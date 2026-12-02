@@ -39,9 +39,9 @@ print(score.metadata["judge_scores"])
 
 ## How it works
 
-- Each judge is invoked independently (sync or async depending on the implementation).
+- Each judge is invoked independently. `score()` calls the judges one after another; `await jury.ascore(...)` awaits every judge's own `ascore()` concurrently, so the jury takes about as long as its slowest judge.
 - Their `ScoreResult.value` fields are averaged to produce the final score.
-- Individual results are stored in `metadata["judge_scores"]` for diagnostics.
+- Individual results are stored in `metadata["judge_scores"]` for diagnostics, in the order the judges were given.
 
 ## Configuration
 

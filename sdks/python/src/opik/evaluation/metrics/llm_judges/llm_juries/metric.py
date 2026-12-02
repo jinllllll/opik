@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, Iterable, List, Optional
 
 from opik.evaluation.metrics.base_metric import BaseMetric
@@ -29,6 +30,28 @@ def _attribute_scores(scores: List[ScoreResult]) -> Dict[str, float]:
             key = f"{result.name}#{count}"
         attributed[key] = result.value
     return attributed
+
+
+def _validated_votes(judge: BaseMetric, raw_result: Any) -> List[ScoreResult]:
+    judge_results = raw_result if isinstance(raw_result, list) else [raw_result]
+
+    votes: List[ScoreResult] = []
+    for result in judge_results:
+        if not isinstance(result, ScoreResult):
+            raise exceptions.MetricComputationError(
+                f"Judge {judge.name} returned unexpected result type {type(result)!r}"
+            )
+        if result.scoring_failed:
+            raise exceptions.MetricComputationError(
+                f"Judge {judge.name} returned a failed score '{result.name}': "
+                f"{result.reason}"
+            )
+        if not 0 <= result.value <= 1:
+            raise exceptions.MetricComputationError(
+                f"Judge {judge.name} returned out-of-range score {result.value}"
+            )
+        votes.append(result)
+    return votes
 
 
 class LLMJuriesJudge(BaseMetric):
@@ -83,24 +106,53 @@ class LLMJuriesJudge(BaseMetric):
                 raw_result: Any = precomputed[judge]
             else:
                 raw_result = judge.score(*args, **kwargs)
-            judge_results = raw_result if isinstance(raw_result, list) else [raw_result]
+            scores.extend(_validated_votes(judge, raw_result))
 
-            for result in judge_results:
-                if not isinstance(result, ScoreResult):
-                    raise exceptions.MetricComputationError(
-                        f"Judge {judge.name} returned unexpected result type {type(result)!r}"
-                    )
-                if result.scoring_failed:
-                    raise exceptions.MetricComputationError(
-                        f"Judge {judge.name} returned a failed score '{result.name}': "
-                        f"{result.reason}"
-                    )
-                if not 0 <= result.value <= 1:
-                    raise exceptions.MetricComputationError(
-                        f"Judge {judge.name} returned out-of-range score {result.value}"
-                    )
-                scores.append(result)
+        return self._consensus(scores)
 
+    async def ascore(self, *args: Any, **kwargs: Any) -> ScoreResult:
+        """
+        Asynchronously score with every judge at once and average the votes.
+
+        Judges are awaited concurrently through their own ``ascore``, so a jury
+        takes about as long as its slowest judge rather than the sum of all of
+        them. Votes are collected and validated in the order the judges were
+        given, exactly as in ``score``.
+
+        Returns:
+            A ``ScoreResult`` whose ``metadata["judge_scores"]`` holds one entry
+            per vote that contributed to the average.
+
+        Raises:
+            MetricComputationError: Under the same conditions as ``score``.
+                Every judge call is allowed to finish; if several judges fail,
+                the error of the first failing judge in ``judges`` order is
+                raised, so the outcome does not depend on which judge answered
+                first.
+        """
+        precomputed: Optional[Dict[BaseMetric, ScoreResult]] = kwargs.pop(
+            "precomputed", None
+        )
+
+        async def collect_vote(judge: BaseMetric) -> Any:
+            if precomputed is not None and judge in precomputed:
+                return precomputed[judge]
+            return await judge.ascore(*args, **kwargs)
+
+        raw_results = await asyncio.gather(
+            *(collect_vote(judge) for judge in self._judges),
+            return_exceptions=True,
+        )
+
+        scores: List[ScoreResult] = []
+        for judge, raw_result in zip(self._judges, raw_results):
+            if isinstance(raw_result, BaseException):
+                raise raw_result
+            scores.extend(_validated_votes(judge, raw_result))
+
+        return self._consensus(scores)
+
+    def _consensus(self, scores: List[ScoreResult]) -> ScoreResult:
         if not scores:
             raise exceptions.MetricComputationError("No judge scores produced")
 

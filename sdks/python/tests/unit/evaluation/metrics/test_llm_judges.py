@@ -1,8 +1,11 @@
+import asyncio
+import unittest.mock
 from typing import Any, List, Optional
 
 import pytest
 
 from opik import exceptions
+from opik.decorator import tracker
 from opik.evaluation.metrics.llm_judges.llm_juries.metric import (
     LLMJuriesJudge,
 )
@@ -219,3 +222,156 @@ def test_llm_juries_judge__valid_zero_score__included_in_average() -> None:
     assert result.value == pytest.approx(0.5)
     assert not result.scoring_failed
     assert result.metadata["judge_scores"] == {"zero": 0.0, "one": 1.0}
+
+
+class AsyncJudge(NamedJudge):
+    """A judge with a native ``ascore`` that finishes after ``delay`` seconds."""
+
+    def __init__(
+        self,
+        value: float,
+        score_name: str,
+        delay: float = 0.0,
+        error: Optional[Exception] = None,
+        started: Optional[List[str]] = None,
+        track: bool = False,
+        scoring_failed: bool = False,
+    ) -> None:
+        super().__init__(value, score_name, scoring_failed=scoring_failed)
+        self._delay = delay
+        self._error = error
+        self._started = started if started is not None else []
+        if track:
+            # NamedJudge is built untracked; opt in the way BaseMetric does.
+            tracked = tracker.track(name=score_name)
+            self.score = tracked(self.score)  # type: ignore[method-assign]
+            self.ascore = tracked(self.ascore)  # type: ignore[method-assign]
+
+    async def ascore(self, *args: Any, **kwargs: Any) -> ScoreResult:
+        self._started.append(self._score_name)
+        await asyncio.sleep(self._delay)
+        if self._error is not None:
+            raise self._error
+        return self.score()
+
+
+def test_llm_juries_judge__ascore__awaits_judges_concurrently() -> None:
+    started: List[str] = []
+
+    async def main() -> ScoreResult:
+        everyone_started = asyncio.Event()
+
+        class GatedJudge(AsyncJudge):
+            async def ascore(self, *args: Any, **kwargs: Any) -> ScoreResult:
+                started.append(self._score_name)
+                if len(started) == 2:
+                    everyone_started.set()
+                # A jury that awaited its judges one by one would never let the
+                # second judge start while the first one is waiting here.
+                await asyncio.wait_for(everyone_started.wait(), timeout=1)
+                return self.score()
+
+        jury = LLMJuriesJudge(
+            judges=[GatedJudge(0.2, "first"), GatedJudge(0.8, "second")],
+            track=False,
+        )
+        return await jury.ascore("dummy output")
+
+    result = asyncio.run(main())
+
+    assert sorted(started) == ["first", "second"]
+    assert result.value == pytest.approx(0.5)
+    assert result.metadata["judge_scores"] == {"first": 0.2, "second": 0.8}
+
+
+def test_llm_juries_judge__ascore__votes_keep_judge_order() -> None:
+    jury = LLMJuriesJudge(
+        judges=[
+            AsyncJudge(0.2, "g_eval_metric", delay=0.05),
+            AsyncJudge(0.8, "g_eval_metric", delay=0.0),
+        ],
+        track=False,
+    )
+
+    result = asyncio.run(jury.ascore("dummy output"))
+
+    # The slower first judge still owns the unnumbered key, as it does in score().
+    assert result.metadata["judge_scores"] == {
+        "g_eval_metric": 0.2,
+        "g_eval_metric#2": 0.8,
+    }
+    assert result == jury.score("dummy output")
+
+
+def test_llm_juries_judge__ascore__first_failing_judge_in_order_wins() -> None:
+    jury = LLMJuriesJudge(
+        judges=[
+            AsyncJudge(0.5, "valid"),
+            AsyncJudge(0.5, "slow", delay=0.05, error=RuntimeError("slow judge")),
+            AsyncJudge(0.5, "fast", delay=0.0, error=ValueError("fast judge")),
+        ],
+        track=False,
+    )
+
+    with pytest.raises(RuntimeError, match="slow judge"):
+        asyncio.run(jury.ascore("dummy output"))
+
+
+@pytest.mark.parametrize(
+    "value, scoring_failed, message",
+    [
+        (0.0, True, "failed score 'invalid_judge'"),
+        (1.5, False, "out-of-range score"),
+    ],
+)
+def test_llm_juries_judge__ascore__invalid_vote__raises(
+    value: float, scoring_failed: bool, message: str
+) -> None:
+    invalid_judge = AsyncJudge(value, "invalid_judge", scoring_failed=scoring_failed)
+    jury = LLMJuriesJudge(
+        judges=[AsyncJudge(1.0, "valid_judge"), invalid_judge], track=False
+    )
+
+    with pytest.raises(exceptions.MetricComputationError, match=message):
+        asyncio.run(jury.ascore("dummy output"))
+
+
+def test_llm_juries_judge__ascore__precomputed_judge_is_not_called() -> None:
+    started: List[str] = []
+    precomputed_judge = AsyncJudge(0.2, "precomputed", started=started)
+    live_judge = AsyncJudge(0.8, "live", started=started)
+    jury = LLMJuriesJudge(judges=[precomputed_judge, live_judge], track=False)
+
+    result = asyncio.run(
+        jury.ascore(
+            "dummy output", precomputed={precomputed_judge: precomputed_judge.score()}
+        )
+    )
+
+    assert started == ["live"]
+    assert result.value == pytest.approx(0.5)
+    assert result.metadata["judge_scores"] == {"precomputed": 0.2, "live": 0.8}
+
+
+def test_llm_juries_judge__ascore__track_enabled__judge_spans_nested_under_jury(
+    fake_backend,
+) -> None:
+    with unittest.mock.patch(
+        "opik.config.OpikConfig.check_for_known_misconfigurations",
+        return_value=False,
+    ):
+        jury = LLMJuriesJudge(
+            judges=[
+                AsyncJudge(0.2, "first", delay=0.02, track=True),
+                AsyncJudge(0.8, "second", track=True),
+            ],
+            track=True,
+        )
+        asyncio.run(jury.ascore(output="dummy output"))
+
+    tracker.flush_tracker()
+
+    assert len(fake_backend.trace_trees) == 1
+    jury_span = fake_backend.trace_trees[0].spans[0]
+    assert jury_span.name == "llm_juries_judge"
+    assert sorted(span.name for span in jury_span.spans) == ["first", "second"]
